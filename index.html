@@ -206,13 +206,13 @@
     .alert-rx-passive { background: #0b0f14; border: 1px solid var(--border); border-radius: 3px; padding: 4px 6px; margin-top: 4px; font-size: 10.5px; color: var(--muted); }
 
     /* Mini Object Create/Edit Dialog */
-    #objDialogBackdrop {
+    #objDialogBackdrop, #gpxRecBackdrop {
       display: none; position: fixed; inset: 0; z-index: 1100;
       background: rgba(0,0,0,.58); align-items: center; justify-content: center;
       padding: 12px;
     }
-    #objDialogBackdrop.open { display: flex; }
-    #objDialog {
+    #objDialogBackdrop.open, #gpxRecBackdrop.open { display: flex; }
+    #objDialog, #gpxRecDialog {
       width: 340px; max-width: 100%; max-height: 92dvh; overflow-y: auto;
       background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
       box-shadow: 0 12px 32px rgba(0,0,0,.65);
@@ -511,6 +511,9 @@
   .qm-btn.urgent:hover { background: #fecaca; }
   .qm-cd { display: none; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; font-size: 12px; }
   .qm-cd.show { display: flex; }
+  .gpx-rec { margin-top:4px; padding:4px 6px; border-radius:4px; background:#3b0a0a; border:1px solid #b91c1c; color:#fecaca; font-size:11px; }
+  .gpx-rec .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#ef4444; margin-right:4px; animation: gpxBlink 1.2s infinite; }
+  @keyframes gpxBlink { 50% { opacity: .25; } }
   .chat-unread { display:inline-block; min-width:16px; padding:0 4px; border-radius:8px; background:#dc2626; color:#fff; font-size:10px; line-height:16px; margin-left:3px; }
   .chat-feed { margin-top:8px; height:min(52vh, 460px); overflow-y:auto; background:var(--panel-2); border:1px solid var(--border); border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:6px; }
   .chat-msg { max-width:82%; padding:6px 8px; border-radius:8px; font-size:12.5px; line-height:1.35; word-break:break-word; white-space:pre-wrap; }
@@ -844,13 +847,12 @@
       <div id="userList" class="hint">Henüz kullanıcı konumu yok.</div>
     </div>
 
-    <div class="card" id="gpxTracksCard" style="display:none;">
-      <h3>İçe Aktarılan GPX İzleri (<span id="gpxTrackCount">0</span>)</h3>
-      <div id="gpxTrackList"></div>
-    </div>
-
     <div class="card">
       <h3>Nesneler (<span id="objCount">0</span>)</h3>
+      <div id="gpxTracksCard" style="display:none;margin-bottom:8px;">
+        <div class="hint" style="margin:0 0 4px;"><b>GPX kayıtları ve izler (<span id="gpxTrackCount">0</span>)</b></div>
+        <div id="gpxTrackList"></div>
+      </div>
       <div id="objList" class="hint">Henüz nesne yok. (Sektörler sağ üst panelde listelenir.)</div>
     </div>
   </div>
@@ -1242,6 +1244,27 @@
   </div>
 </div>
 
+<!-- GPX KAYIT ADLANDIRMA -->
+<div id="gpxRecBackdrop" role="dialog" aria-modal="true">
+  <div id="gpxRecDialog">
+    <div class="od-head">
+      <span id="gpxRecTitle">GPX Kaydını Durdur</span>
+      <button id="btnGpxRecClose" class="sm">✕</button>
+    </div>
+    <div class="od-body">
+      <div class="hint" id="gpxRecInfo" style="margin-top:0;"></div>
+      <label>Kayıt adı</label>
+      <input id="gpxRecName" type="text" maxlength="80" />
+      <div class="btn-grid" style="margin-top:12px;">
+        <button id="btnGpxRecSave" class="primary">Kaydet (Nesneler'e)</button>
+        <button id="btnGpxRecSaveDl" class="success">Kaydet &amp; .gpx İndir</button>
+        <button id="btnGpxRecDiscard" class="danger">Kaydı Sil</button>
+        <button id="btnGpxRecCancel">Vazgeç (kayıt sürsün)</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- USER QUICK MESSAGE / ALERT MODAL -->
 <div id="userActionBackdrop" role="dialog" aria-modal="true" aria-labelledby="userActionTitle">
   <div id="userActionDialog">
@@ -1484,6 +1507,8 @@
     objects: new Map(),
     users: new Map(),
     gpxTracks: new Map(),
+    gpxRec: new Map(),      // GPX kaydı süren kişiler: sender -> { sender, startedAt, pts }
+    gpxRecStopSender: null,
     dedup: new Map(),
     alertDedupCache: new Map(),
     ackDedupCache: new Map(),
@@ -1646,6 +1671,8 @@
   const ONLINE_WINDOW_MS = 5 * 60 * 1000;
   const CHAT_MAX_TEXT = 500;
   const RCPT_SENT_STORE_KEY = 'sarmap_rcptSent';
+  const CHAT_READ_STORE_KEY = 'sarmap_chatRead';     // okunmuş mesaj id'leri (yeniden bağlanınca okunmamış görünmesin)
+  const CHAT_CLEARED_STORE_KEY = 'sarmap_chatCleared';
   const lastSeen = new Map(); // küçük harf çağrı adı / ClientID -> son payload ts'i
   const chat = {
     items: new Map(),       // id -> mesaj / uyarı / onay satırı
@@ -1655,8 +1682,20 @@
     rcptRefs: new Set(),    // bana gelen rcpt'lerin ref'leri (mesaj sonradan gelirse ✓✓ için)
     ackedAlerts: new Map(), // alertId -> Set(onaylayanlar)
     cleared: new Set(),     // "Temizle" ile yerelden kaldırılan id'ler (retained tekrar gelince eklenmez)
-    rcptSent: new Set()     // rcpt gönderdiğim ref'ler (mesaj başına bir kez, yeniden başlatmada da)
+    rcptSent: new Set(),    // rcpt gönderdiğim ref'ler (mesaj başına bir kez, yeniden başlatmada da)
+    readIds: new Set()      // okunmuş mesaj/uyarı id'leri (kalıcı)
   };
+  function loadIdSet(key, set) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(key) || '[]');
+      if (Array.isArray(saved)) saved.forEach(r => set.add(String(r)));
+    } catch (_) {}
+  }
+  function saveIdSet(key, set, max) {
+    try { localStorage.setItem(key, JSON.stringify([...set].slice(-max))); } catch (_) {}
+  }
+  loadIdSet(CHAT_READ_STORE_KEY, chat.readIds);
+  loadIdSet(CHAT_CLEARED_STORE_KEY, chat.cleared);
   try {
     const saved = JSON.parse(localStorage.getItem(RCPT_SENT_STORE_KEY) || '[]');
     if (Array.isArray(saved)) saved.forEach(r => chat.rcptSent.add(String(r)));
@@ -1743,9 +1782,10 @@
   function chatAdd(item, notify) {
     if (chat.cleared.has(item.id)) return;
     chat.items.set(item.id, item);
-    if (!item.mine && item.kind !== 'sys') {
+    if (!item.mine && item.kind !== 'sys' && !chat.readIds.has(item.id)) {
       const visible = isChatVisible() && chat.conv === item.convKey;
-      if (!visible) chat.unread.set(item.convKey, (chat.unread.get(item.convKey) || 0) + 1);
+      if (visible) markConvRead(item.convKey);
+      else chat.unread.set(item.convKey, (chat.unread.get(item.convKey) || 0) + 1);
       if (notify) {
         playRemoteAlertTone('INFO');
         if (!visible) toast(`💬 ${item.sender}${item.convKey ? ' (özel)' : ''}: ${item.text.slice(0, 80)}`, 3500);
@@ -1754,6 +1794,14 @@
     renderChat();
   }
   // DM / kişiye uyarı görünürlüğü (§10): target doluysa yalnızca gönderen ve alıcı görür.
+  function markConvRead(convKey) {
+    let changed = false;
+    for (const it of chat.items.values()) {
+      if (it.convKey === convKey && !it.mine && it.kind !== 'sys' && !chat.readIds.has(it.id)) { chat.readIds.add(it.id); changed = true; }
+    }
+    chat.unread.delete(convKey);
+    if (changed) saveIdSet(CHAT_READ_STORE_KEY, chat.readIds, 2000);
+  }
   function chatVisible(target, mine) {
     return !target || mine || isMeName(target);
   }
@@ -1912,7 +1960,7 @@
   function renderChat(forceScroll = false) {
     const feed = $('chatFeed');
     if (!feed) return;
-    if (isChatVisible()) chat.unread.delete(chat.conv);
+    if (isChatVisible()) markConvRead(chat.conv);
     const total = [...chat.unread.values()].reduce((a, b) => a + b, 0);
     const badge = $('chatUnread');
     if (badge) { badge.textContent = total > 99 ? '99+' : String(total); badge.style.display = total ? '' : 'none'; }
@@ -1970,6 +2018,7 @@
   });
   $('btnChatClear').addEventListener('click', () => {
     for (const [id, it] of chat.items) if (it.convKey === chat.conv) { chat.cleared.add(id); chat.items.delete(id); }
+    saveIdSet(CHAT_CLEARED_STORE_KEY, chat.cleared, 2000);
     renderChat(true);
   });
   $('chatFeed').addEventListener('click', e => {
@@ -3178,6 +3227,8 @@
     else if (btn.dataset.uact === 'dm') openChatWith(u.sender);
     else if (btn.dataset.uact === 'alert') focusSidebarTargetSection('alert', u.sender);
     else if (btn.dataset.uact === 'gpx') exportUserTrackGpx(u);
+    else if (btn.dataset.uact === 'recstart') startGpxRec(u.sender);
+    else if (btn.dataset.uact === 'recstop') openGpxRecStop(u.sender);
     else if (btn.dataset.uact === 'cleartrack') {
       u.track = [{ lat: u.lat, lon: u.lon, ts: u.ts }];
       renderUserTrack(u); renderLists(); toast(`${u.sender} iz geçmişi temizlendi.`);
@@ -3187,11 +3238,13 @@
   $('gpxTrackList').addEventListener('click', e => {
     const btn = e.target.closest('button[data-gact]');
     if (!btn) return;
+    if (btn.dataset.gact === 'recstop') { openGpxRecStop(btn.dataset.sender); return; }
     const t = state.gpxTracks.get(btn.dataset.id);
     if (!t) return;
     if (btn.dataset.gact === 'zoom' && t.pts.length) { map.fitBounds(t.pts.map(p => [p.lat, p.lon]), { padding: [40, 40] }); if (window.innerWidth <= 768) closeMobileDrawer(); }
-    else if (btn.dataset.gact === 'export') downloadFile(`${sanitizeFilename(t.name)}_${dateStamp()}.gpx`, buildGpxXml(t.name, [{ name: t.name, pts: t.pts }]), 'application/gpx+xml;charset=utf-8');
-    else if (btn.dataset.gact === 'del') { if (t.layer) state.layers.tracks.removeLayer(t.layer); state.gpxTracks.delete(t.id); renderLists(); }
+    else if (btn.dataset.gact === 'export') downloadGpxTrack(t);
+    else if (btn.dataset.gact === 'share') shareGpxTrack(t);
+    else if (btn.dataset.gact === 'del') { if (t.layer) state.layers.tracks.removeLayer(t.layer); state.gpxTracks.delete(t.id); if (t.rec) persistSavedGpx(); renderLists(); }
   });
 
   function bindPopupDelegation(layer) {
@@ -3304,7 +3357,9 @@
             <button class="sm danger" data-uact="alert" data-sender="${esc(u.sender)}">Uyarı Gönder</button>
             <button class="sm" data-uact="gpx" data-sender="${esc(u.sender)}">.gpx</button>
             <button class="sm" data-uact="cleartrack" data-sender="${esc(u.sender)}">İz Sil</button>
+            ${gpxRecButtonHtml(u.sender)}
           </div>
+          ${gpxRecStatusHtml(u.sender)}
 
         </div>`;
       }).join('');
@@ -3353,6 +3408,7 @@
     const color = prev ? prev.color : pickUserColor(sender, src);
     const markerFill = src === 'FSK' ? '#a855f7' : color;
     appendTrackPoint(track, lat, lon, safeTs);
+    gpxRecAddPoint(sender, lat, lon, safeTs, motion);
     if (prev?.marker) state.layers.users.removeLayer(prev.marker);
     // Son iki konum arası ≥ 25 m ise hareket yönünü (kerteriz) gösteren ok, değilse duran (daire) simgesi.
     let headingDeg = null;
@@ -3397,20 +3453,21 @@
     $('objCount').textContent = nonSectors.length;
     $('sectorCount').textContent = sectors.length;
     $('gpxTrackCount').textContent = state.gpxTracks.size;
-    $('gpxTracksCard').style.display = state.gpxTracks.size > 0 ? 'block' : 'none';
+    $('gpxTracksCard').style.display = (state.gpxTracks.size > 0 || state.gpxRec.size > 0) ? 'block' : 'none';
 
     renderUserList();
 
-    $('gpxTrackList').innerHTML = [...state.gpxTracks.values()].map(t => `
+    $('gpxTrackList').innerHTML = gpxActiveRecHtml() + [...state.gpxTracks.values()].map(t => `
       <div class="item">
         <div class="item-head">
           <span style="display:flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:2px;background:${t.color};display:inline-block;"></span><b>${esc(t.name)}</b></span>
-          <span class="src-badge src-IMPORT">GPX</span>
+          <span class="src-badge src-${t.rec ? 'MQTT' : 'IMPORT'}">${t.rec ? 'KAYIT' : 'GPX'}</span>
         </div>
-        <div class="hint">${t.pts.length} nokta</div>
+        <div class="hint">${t.pts.length} nokta${t.rec ? ` · kayıt: ${esc(t.rec.sender)} · ${esc(fmtRecSpan(t.pts))} · ${esc(fmtDist(trackLengthM(t.pts)))}` : ''}</div>
         <div class="item-actions">
           <button class="sm" data-gact="zoom" data-id="${esc(t.id)}">Git</button>
-          <button class="sm" data-gact="export" data-id="${esc(t.id)}">.gpx</button>
+          <button class="sm" data-gact="export" data-id="${esc(t.id)}">Dışa Aktar (.gpx)</button>
+          <button class="sm primary" data-gact="share" data-id="${esc(t.id)}">Paylaş</button>
           <button class="sm danger" data-gact="del" data-id="${esc(t.id)}">Kaldır</button>
         </div>
       </div>`).join('');
@@ -3490,6 +3547,202 @@
     downloadFile(fname, buildGpxXml(`${u.sender} Hareket Geçmişi`, [{ name: u.sender, pts: u.track }]), 'application/gpx+xml;charset=utf-8');
     log(`GPX dışa aktarıldı: ${fname}`);
   }
+  // ---------------- GPX KAYIT: kişinin MQTT'ye gönderdiği tüm konumları sürekli kaydet ----------------
+  // Birden çok kişi eş zamanlı kaydedilebilir. Kayıt tarayıcı hafızasında da tutulur (sayfa yenilense de sürer).
+  // Bağlantı koparsa: yeniden bağlanınca gelen ilk konum son noktadan daha yeniyse kayda eklenir ve kayıt kaldığı yerden sürer.
+  const GPX_REC_STORE_KEY = 'sarmap_gpxRec';
+  const GPX_SAVED_STORE_KEY = 'sarmap_gpxSaved';
+  function cleanRecPts(arr) {
+    return (Array.isArray(arr) ? arr : []).map(p => ({
+      lat: Number(p && p.lat), lon: Number(p && p.lon), ts: Number(p && p.ts), ele: p && p.ele != null ? Number(p.ele) : undefined
+    })).filter(p => isValidApkCoord(p.lat, p.lon) && Number.isFinite(p.ts));
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem(GPX_REC_STORE_KEY) || '[]');
+    if (Array.isArray(saved)) saved.forEach(r => {
+      if (r && typeof r.sender === 'string' && r.sender) state.gpxRec.set(r.sender, { sender: r.sender, startedAt: Number(r.startedAt) || Date.now(), pts: cleanRecPts(r.pts) });
+    });
+  } catch (_) {}
+  let gpxRecPersistTimer = null;
+  function persistGpxRec(immediate = false) {
+    clearTimeout(gpxRecPersistTimer);
+    const write = () => {
+      try { localStorage.setItem(GPX_REC_STORE_KEY, JSON.stringify([...state.gpxRec.values()])); }
+      catch (_) { log('GPX kaydı tarayıcı hafızasına yazılamadı (alan dolu olabilir); kayıt bellekte sürüyor.', 'WARN'); }
+    };
+    if (immediate) write(); else gpxRecPersistTimer = setTimeout(write, 2000);
+  }
+  function persistSavedGpx() {
+    const list = [...state.gpxTracks.values()].filter(t => t.rec).map(t => ({ id: t.id, name: t.name, color: t.color, rec: t.rec, pts: t.pts }));
+    try { localStorage.setItem(GPX_SAVED_STORE_KEY, JSON.stringify(list)); }
+    catch (_) { toast('Kayıt tarayıcı hafızasına sığmadı; kaybolmaması için .gpx olarak indirin.', 6000); }
+  }
+  function trackLengthM(pts) {
+    let d = 0;
+    for (let i = 1; i < pts.length; i++) d += calcDistance(pts[i - 1].lat, pts[i - 1].lon, pts[i].lat, pts[i].lon);
+    return d;
+  }
+  function fmtRecSpan(pts) {
+    if (!pts || pts.length < 2) return '0 dk';
+    const min = Math.round((pts[pts.length - 1].ts - pts[0].ts) / 60000);
+    return min >= 60 ? `${Math.floor(min / 60)} sa ${min % 60} dk` : `${min} dk`;
+  }
+  function gpxRecAddPoint(sender, lat, lon, ts, motion) {
+    const r = state.gpxRec.get(sender);
+    if (!r) return;
+    const t = Number(ts) || Date.now();
+    const last = r.pts[r.pts.length - 1];
+    if (last && t <= last.ts) return; // aynı konumun tekrarı (retained) veya daha eski nokta
+    const p = { lat: Number(Number(lat).toFixed(7)), lon: Number(Number(lon).toFixed(7)), ts: t };
+    if (motion && Number.isFinite(motion.alt)) p.ele = motion.alt;
+    r.pts.push(p);
+    persistGpxRec();
+  }
+  function gpxRecButtonHtml(sender) {
+    return state.gpxRec.has(sender)
+      ? `<button class="sm danger" data-uact="recstop" data-sender="${esc(sender)}">■ GPX Durdur</button>`
+      : `<button class="sm success" data-uact="recstart" data-sender="${esc(sender)}">● GPX Kayıt Başlat</button>`;
+  }
+  function gpxRecStatusHtml(sender) {
+    const r = state.gpxRec.get(sender);
+    if (!r) return '';
+    const since = new Date(r.startedAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+    return `<div class="gpx-rec"><span class="dot"></span>GPX kaydı (${esc(since)}'den beri): ${r.pts.length} nokta · ${esc(fmtRecSpan(r.pts))} · ${esc(fmtDist(trackLengthM(r.pts)))}</div>`;
+  }
+  function startGpxRec(sender) {
+    if (!sender || state.gpxRec.has(sender)) return;
+    const r = { sender, startedAt: Date.now(), pts: [] };
+    state.gpxRec.set(sender, r);
+    const u = state.users.get(sender);
+    if (u) gpxRecAddPoint(sender, u.lat, u.lon, u.ts, u.motion);
+    persistGpxRec(true);
+    log(`GPX kaydı başladı: ${sender}`);
+    toast(`● ${sender} için GPX kaydı başladı.`);
+    renderLists();
+  }
+  function openGpxRecStop(sender) {
+    const r = state.gpxRec.get(sender);
+    if (!r) return;
+    state.gpxRecStopSender = sender;
+    $('gpxRecTitle').textContent = `GPX Kaydını Durdur — ${sender}`;
+    $('gpxRecInfo').textContent = `${r.pts.length} nokta · ${fmtRecSpan(r.pts)} · ${fmtDist(trackLengthM(r.pts))}. Kayda bir ad verin.`;
+    $('gpxRecName').value = `${sanitizeFilename(sender)}_${dateStamp()}`;
+    $('btnGpxRecDiscard').textContent = 'Kaydı Sil';
+    $('btnGpxRecDiscard').dataset.armed = '';
+    $('gpxRecBackdrop').classList.add('open');
+    setTimeout(() => { $('gpxRecName').focus(); $('gpxRecName').select(); }, 30);
+  }
+  function closeGpxRecDialog() {
+    $('gpxRecBackdrop').classList.remove('open');
+    state.gpxRecStopSender = null;
+  }
+  function finishGpxRec(download) {
+    const sender = state.gpxRecStopSender;
+    const r = sender ? state.gpxRec.get(sender) : null;
+    if (!r) { closeGpxRecDialog(); return; }
+    if (r.pts.length === 0) { toast('Kayıtta nokta yok; kaydedilmedi.'); discardGpxRec(); return; }
+    const name = ($('gpxRecName').value.trim() || `${sanitizeFilename(sender)}_${dateStamp()}`).slice(0, 80);
+    const t = addGpxTrack({
+      id: makeObjectId('gpx'), name, pts: r.pts,
+      rec: { sender, startedAt: r.startedAt, stoppedAt: Date.now() }
+    });
+    state.gpxRec.delete(sender);
+    persistGpxRec(true);
+    persistSavedGpx();
+    closeGpxRecDialog();
+    renderLists();
+    log(`GPX kaydı durduruldu ve kaydedildi: ${name} (${sender}, ${t.pts.length} nokta)`);
+    toast(`GPX kaydı kaydedildi: ${name} (Nesneler bölümünde)`);
+    if (download) downloadGpxTrack(t);
+  }
+  function discardGpxRec() {
+    const sender = state.gpxRecStopSender;
+    if (sender) { state.gpxRec.delete(sender); persistGpxRec(true); log(`GPX kaydı silindi: ${sender}`); }
+    closeGpxRecDialog();
+    renderLists();
+  }
+  function addGpxTrack({ id, name, pts, color, rec }) {
+    const col = color || TRACK_PALETTE[state.gpxTracks.size % TRACK_PALETTE.length];
+    const layer = L.polyline(pts.map(p => [p.lat, p.lon]), { color: col, weight: 3, opacity: 0.9 })
+      .bindTooltip(`GPX: ${esc(name)} (${pts.length} nokta)`, { sticky: true, className: 'sector-label' })
+      .addTo(state.layers.tracks);
+    const t = { id, name, pts, color: col, layer, rec: rec || null };
+    state.gpxTracks.set(id, t);
+    return t;
+  }
+  function gpxFileName(t) {
+    const base = sanitizeFilename(t.name) || `kayit_${dateStamp()}`;
+    return /\.gpx$/i.test(base) ? base : `${base}.gpx`;
+  }
+  function gpxXmlOf(t) {
+    return buildGpxXml(t.name, [{ name: t.rec ? `${t.name} (${t.rec.sender})` : t.name, pts: t.pts }]);
+  }
+  function downloadGpxTrack(t) {
+    const fname = gpxFileName(t);
+    downloadFile(fname, gpxXmlOf(t), 'application/gpx+xml;charset=utf-8');
+    log(`GPX dışa aktarıldı: ${fname}`);
+  }
+  // Paylaş: Web Share API (telefonda WhatsApp, Locus, Google Drive vb.). Desteklenmezse dosya indirilir.
+  async function shareGpxTrack(t) {
+    const fname = gpxFileName(t);
+    const xml = gpxXmlOf(t);
+    const candidates = [
+      new File([xml], fname, { type: 'application/gpx+xml' }),
+      new File([xml], fname, { type: 'application/octet-stream' })
+    ];
+    const file = navigator.canShare ? candidates.find(f => { try { return navigator.canShare({ files: [f] }); } catch (_) { return false; } }) : null;
+    if (!file || !navigator.share) {
+      toast('Bu tarayıcı .gpx dosya paylaşımını desteklemiyor; dosya indiriliyor.', 5000);
+      downloadGpxTrack(t);
+      return;
+    }
+    try {
+      await navigator.share({ files: [file], title: t.name, text: `GPX: ${t.name}` });
+      log(`GPX paylaşıldı: ${fname}`);
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      toast('Paylaşım başarısız; dosya indiriliyor.', 5000);
+      downloadGpxTrack(t);
+    }
+  }
+  function restoreSavedGpx() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(GPX_SAVED_STORE_KEY) || '[]');
+      if (!Array.isArray(saved)) return;
+      saved.forEach(t => {
+        const pts = cleanRecPts(t && t.pts);
+        if (!t || !t.id || pts.length === 0 || state.gpxTracks.has(String(t.id))) return;
+        addGpxTrack({ id: String(t.id), name: String(t.name || 'GPX kaydı').slice(0, 80), pts, color: t.color, rec: t.rec || { sender: '?' } });
+      });
+    } catch (_) {}
+  }
+  function gpxActiveRecHtml() {
+    return [...state.gpxRec.values()].map(r => `
+      <div class="item">
+        <div class="item-head"><b>● Kayıt sürüyor: ${esc(r.sender)}</b><span class="src-badge src-MQTT">REC</span></div>
+        ${gpxRecStatusHtml(r.sender)}
+        <div class="item-actions"><button class="sm danger" data-gact="recstop" data-sender="${esc(r.sender)}">■ GPX Durdur</button></div>
+      </div>`).join('');
+  }
+  $('btnGpxRecSave').addEventListener('click', () => finishGpxRec(false));
+  $('btnGpxRecSaveDl').addEventListener('click', () => finishGpxRec(true));
+  $('btnGpxRecCancel').addEventListener('click', closeGpxRecDialog);
+  $('btnGpxRecClose').addEventListener('click', closeGpxRecDialog);
+  $('gpxRecName').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); finishGpxRec(false); }
+    else if (e.key === 'Escape') closeGpxRecDialog();
+  });
+  $('btnGpxRecDiscard').addEventListener('click', () => {
+    const b = $('btnGpxRecDiscard');
+    if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = 'Emin misiniz? Tekrar basın'; return; }
+    discardGpxRec();
+  });
+  setTimeout(() => {
+    restoreSavedGpx();
+    if (state.gpxRec.size) log(`Süren GPX kayıtları geri yüklendi: ${[...state.gpxRec.keys()].join(', ')}`);
+    renderLists();
+  }, 0);
+
   $('btnExportMyGpx').addEventListener('click', () => {
     if (state.myTrack.length === 0) { toast('Kendi hareket geçmişiniz boş.'); return; }
     const cs = $('senderName').value.trim() || 'Web-1';
@@ -3969,7 +4222,9 @@
   function handleIncomingMqtt(topic, text, isRetained = false) {
     const safeTopic = String(topic ?? '');
     const safeText = String(text ?? '');
-    if (!inboundAllowed()) {
+    // Bağlanınca broker'ın topluca gönderdiği retained kayıtlar (POI, sektör, mesaj…) sınırlı ve meşru:
+    // flood korumasına takılıp düşmesinler (aksi halde ilk 60'tan sonrası — ör. sektörler — kayboluyordu).
+    if (!isRetained && !inboundAllowed()) {
       state.rxFloodDropCount++;
       const now = Date.now();
       if (now - state.lastRxFloodWarnAt >= 2000) {
