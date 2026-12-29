@@ -1737,15 +1737,52 @@
     if (diff < 86400000) return `${Math.floor(diff / 3600000)} sa önce`;
     return new Date(tsMs).toLocaleString('tr-TR');
   }
+  // §15: kişinin kendi yayınladığı durum (status + Last Will). Varsa çevrimiçi bilgisinin kaynağı budur.
+  const peerStatus = new Map(); // peerKey / küçük harf ad -> { st, ts, plat, app, at }
+  const fskSeen = new Map();    // peerKey -> son telsiz (FSK) paketi zamanı
+  const FSK_ONLINE_GRACE_MS = 2 * 60 * 1000;
+  function statusOf(name) {
+    const k = String(name || '').trim();
+    if (!k) return null;
+    return peerStatus.get(peerKey(k)) || peerStatus.get(k.toLowerCase()) || null;
+  }
+  function setPeerStatus(sender, topicUser, rec) {
+    [sender, topicUser].forEach(n => {
+      const k = String(n || '').trim();
+      if (!k) return;
+      [k.toLowerCase(), peerKey(k)].forEach(key => {
+        const prev = peerStatus.get(key);
+        if (prev && prev.ts > rec.ts) return; // daha eski durum
+        peerStatus.set(key, {
+          ...rec,
+          plat: rec.plat || (prev && prev.plat) || '', // offline will cihaz/sürüm taşımaz: öncekini hatırla
+          app: rec.app || (prev && prev.app) || ''
+        });
+      });
+    });
+  }
+  function markFskSeen(name) {
+    const k = String(name || '').trim();
+    if (k) fskSeen.set(peerKey(k), Date.now());
+  }
   function isOnline(name) {
+    const st = statusOf(name);
+    if (st) {
+      if (st.st === 'online') return true;
+      const f = fskSeen.get(peerKey(name)) || 0;
+      return f > st.at && (Date.now() - f) <= FSK_ONLINE_GRACE_MS;
+    }
     const t = lastSeenOf(name);
     return t > 0 && (Date.now() - t) <= ONLINE_WINDOW_MS;
   }
   function presenceHtml(name) {
     const t = lastSeenOf(name);
-    if (!t) return '<span class="presence off">son görülme bilinmiyor</span>';
-    if (isOnline(name)) return '<span class="presence on">● çevrimiçi</span>';
-    return `<span class="presence off">son görülme ${esc(fmtAgo(t))}</span>`;
+    if (!t && !statusOf(name)) return '<span class="presence off">son görülme bilinmiyor</span>';
+    const st = statusOf(name);
+    const dev = st && (st.plat || st.app) ? ` <span class="presence off">· ${esc([st.plat, st.app].filter(Boolean).join(' '))}</span>` : '';
+    if (isOnline(name)) return '<span class="presence on">● çevrimiçi</span>' + dev;
+    if (!t) return '<span class="presence off">çevrimdışı</span>' + dev;
+    return `<span class="presence off">son görülme ${esc(fmtAgo(t))}</span>` + dev;
   }
 
   // ---- Konum: hız / rakım / yön (§12) ----
@@ -1817,9 +1854,10 @@
     if (!m.mine && m.target) registerPeer(m.sender);
     let status = m.mine ? 'sent' : null;
     if (m.mine && m.target && chat.rcptRefs.has(m.id)) status = 'delivered';
-    chatAdd({ id: m.id, kind: 'chat', sender: m.sender, target: m.target, text: m.text, ts: m.ts, mine: m.mine, status, convKey },
+    chatAdd({ id: m.id, kind: 'chat', sender: m.sender, target: m.target, text: m.text, ts: m.ts, mine: m.mine, status, convKey, radio: !!m.radio },
       !m.mine && !m.missed);
-    if (!m.mine && m.target && isMeName(m.target)) sendRcptOnce(m.id, m.sender);
+    // FSK ile gelen mesaj için rcpt gönderilmez (§13).
+    if (!m.radio && !m.mine && m.target && isMeName(m.target)) sendRcptOnce(m.id, m.sender);
   }
   function chatOnAlert(a) {
     const prev = chat.items.get(a.alertId);
@@ -1882,9 +1920,24 @@
     const text = $('chatText').value.trim();
     if (!text) return;
     if (text.length > CHAT_MAX_TEXT) { toast(`Mesaj en fazla ${CHAT_MAX_TEXT} karakter olabilir.`); return; }
-    if (!state.mqttClient || !state.mqttClient.connected) { toast('MQTT bağlı değil: mesaj gönderilemedi.'); return; }
     const target = chat.conv ? (chat.peers.get(chat.conv) || chat.conv).slice(0, 40) : '';
     const sender = (($('senderName').value || '').trim() || 'Web-1').slice(0, 40);
+    if (!state.mqttClient || !state.mqttClient.connected) {
+      // §13: MQTT yoksa açık 4-FSK/2-FSK ile telsizden (en fazla 100 karakter, rcpt/✓✓ yok).
+      const mode = getActiveFskModeForQuickMsg();
+      if (!mode) { toast('MQTT bağlı değil ve 4-FSK / 2-FSK kapalı: mesaj gönderilemedi.'); return; }
+      if (text.length > 100) { toast('Telsizle en fazla 100 karakter gönderilebilir.'); return; }
+      if (state.isTransmitting) { toast('Zaten bir akustik yayın devam ediyor; bitmesini bekleyin.'); return; }
+      const fid = randomHex(4);
+      const ts = Math.max(1, Math.floor(Date.now()));
+      const id = `fsk-${sender}-${fid}`;
+      chat.items.set(id, { id, kind: 'chat', sender, target, text, ts, mine: true, status: 'pending', convKey: chat.conv, radio: true });
+      $('chatText').value = ''; updateChatCharCount(); renderChat(true);
+      transmitFskPacket({ type: 'CHAT', sender, target, id: fid, text, ts }, `Sohbet${target ? ' → ' + target : ''}`, mode)
+        .then(() => chatSetStatus(id, 'sent'))
+        .catch(err => { chatSetStatus(id, 'error'); toast('Telsiz TX hatası: ' + (err && err.message ? err.message : err)); });
+      return;
+    }
     const id = makeObjectId('chat');
     const ts = Math.max(1, Math.floor(Date.now()));
     const payload = { v: 1, type: 'chat', id, sender, ts, text };
@@ -1919,6 +1972,7 @@
   function isChatVisible() { return $('tab-chat') && $('tab-chat').classList.contains('active'); }
   function tickHtml(it) {
     if (!it.mine) return '';
+    if (it.radio && it.status === 'sent') return '<span class="chat-tick" title="Telsizle gönderildi">✓</span>';
     if (it.status === 'error') return '<span title="Gönderilemedi">⚠ gönderilemedi</span>';
     if (it.status === 'pending') return '<span title="Henüz gönderilmedi">🕓</span>';
     if (!it.convKey) return '<span class="chat-tick" title="Broker\'a iletildi">✓</span>'; // genel: yalnız tek ✓
@@ -1986,7 +2040,7 @@
           `${esc(it.text)}<div class="chat-foot">${time} ${tickHtml(it)}</div>${ackBtn}</div>`;
       }
       return `<div class="chat-msg ${it.mine ? 'mine' : 'other'}">` +
-        (it.mine ? '' : `<div class="chat-meta"><b>${esc(it.sender)}</b></div>`) +
+        (it.mine ? (it.radio ? '<div class="chat-meta">📻 Telsiz</div>' : '') : `<div class="chat-meta"><b>${esc(it.sender)}</b>${it.radio ? ' · 📻 Telsiz' : ''}</div>`) +
         `${esc(it.text)}<div class="chat-foot">${time} ${tickHtml(it)}</div></div>`;
     }).join('');
     if (forceScroll || nearBottom) feed.scrollTop = feed.scrollHeight;
@@ -3971,7 +4025,7 @@
   }
   function connectMqttNow() {
     clearMqttTimer();
-    if (state.mqttClient) { try { state.mqttClient.end(true); } catch (_) {} state.mqttClient = null; }
+    if (state.mqttClient) { publishOfflineStatus(state.mqttClient); try { state.mqttClient.end(false); } catch (_) {} state.mqttClient = null; }
     const host = $('mqttHost').value.trim();
     const port = Number($('mqttPort').value) || 8084;
     const path = $('mqttPath').value.trim() || '/mqtt';
@@ -3990,8 +4044,11 @@
     setMqttBadge('MQTT: Bağlanıyor', 'warn');
     log(`MQTT bağlanılıyor: ${url} (clientId=${clientId})`);
 
+    // §15: Last Will = retained offline durumu (bağlantı anında sabitlenir, cihaz/sürüm taşımaz).
+    const statusTopic = buildMqttTopic('status');
+    const will = statusTopic ? { topic: statusTopic, payload: JSON.stringify(statusPayload('offline')), qos: 1, retain: true } : undefined;
     const client = mqtt.connect(url, {
-      clientId, username, password, protocolVersion: 4, clean: true,
+      clientId, username, password, protocolVersion: 4, clean: true, keepalive: 60, will,
       connectTimeout: 10000, reconnectPeriod: 0 // manual exponential backoff 2->5->10->30s
     });
     state.mqttClient = client;
@@ -4010,6 +4067,7 @@
       toast('MQTT bağlandı.');
       if ($('chkLiveMqttTrack').checked && state.myPos) maybePublishLiveMqttPos(state.myPos.lat, state.myPos.lon, true);
       republishOwnObjects();
+      mqttPublish('status', statusPayload('online'), 1, true, true);
     });
     client.on('error', err => {
       const msg = (err && typeof err.code === 'number') ? connAckMsg(err.code) : (err?.message || 'Bağlantı hatası');
@@ -4028,10 +4086,28 @@
     });
     client.on('message', (topic, payload, packet) => handleIncomingMqtt(topic, payload.toString('utf8'), Boolean(packet && packet.retain)));
   }
+  function statusPayload(st) {
+    const sender = (($('senderName').value || '').trim() || 'Web-1').slice(0, 40);
+    const p = { v: 1, type: 'status', id: st, sender, ts: Date.now(), st };
+    if (st === 'online') p.app = 'web';
+    return p;
+  }
+  // Temiz kapanışta (DISCONNECT will'i tetiklemez) offline durumunu kendimiz yayınlarız.
+  function publishOfflineStatus(client) {
+    const topic = buildMqttTopic('status');
+    if (!client || !client.connected || !topic) return;
+    try { client.publish(topic, JSON.stringify(statusPayload('offline')), { qos: 1, retain: true }); } catch (_) {}
+  }
+  window.addEventListener('pagehide', () => publishOfflineStatus(state.mqttClient));
   $('btnMqttConnect').addEventListener('click', () => { state.mqttReconnectAttempt = 0; connectMqttNow(); });
   $('btnMqttDisconnect').addEventListener('click', () => {
     state.mqttManualClose = true; clearMqttTimer();
-    if (state.mqttClient) { try { state.mqttClient.end(true); } catch (_) {} state.mqttClient = null; }
+    if (state.mqttClient) {
+      const c = state.mqttClient;
+      publishOfflineStatus(c);
+      try { c.end(false); } catch (_) {} // false: kuyruktaki offline mesajı gönderildikten sonra kapat
+      state.mqttClient = null;
+    }
     state.activeSubTopic = null;
     setMqttBadge('MQTT: Kapalı', '');
     log('MQTT bağlantısı kapatıldı.');
@@ -4209,6 +4285,17 @@
       return null;
     }).filter(p => p && Number.isFinite(p[0]) && Number.isFinite(p[1]));
   }
+  function removeUserByClientId(cid) {
+    const k = String(cid || '').toLowerCase();
+    for (const [sender, u] of [...state.users.entries()]) {
+      if (clientIdFor(sender).toLowerCase() !== k) continue;
+      if (u.marker) state.layers.users.removeLayer(u.marker);
+      if (u.trackLine) state.layers.tracks.removeLayer(u.trackLine);
+      state.users.delete(sender);
+      log(`RX MQTT: ${sender} konumu kaldırıldı (boş pos)`);
+    }
+    renderLists();
+  }
   function removeObjectLocal(id) {
     const obj = state.objects.get(id);
     if (!obj) return null;
@@ -4256,6 +4343,8 @@
 
     // Boş payload = tombstone (oluşturan sildi) veya temizlenmiş retained kayıt.
     if (safeText.length === 0) {
+      // §14: boş pos = o kişinin konumu kaldırıldı (eski sürümler gönderebilir).
+      if (!itemId && leaf === 'pos' && topicUser.toLowerCase() !== getClientId().toLowerCase()) removeUserByClientId(topicUser);
       if (itemId && (leaf === 'poi' || leaf === 'shape')) {
         const removed = removeObjectLocal(itemId);
         if (removed) {
@@ -4276,6 +4365,19 @@
     const ts = Number(data.ts ?? data.timestampMs ?? Date.now());
     const type = String(data.type || leaf).toLowerCase();
 
+    // §15 status: süre dolumuna uğramaz; "son görülme"yi yalnızca canlı gelen offline ilerletir.
+    if (leaf === 'status' && !itemId) {
+      if (type !== 'status' || (data.st !== 'online' && data.st !== 'offline')) return;
+      if (topicUser.toLowerCase() === getClientId().toLowerCase()) return;
+      const plat = (data.plat === 'android' || data.plat === 'ios') ? data.plat : '';
+      const app = typeof data.app === 'string' ? data.app.trim().slice(0, 40) : '';
+      setPeerStatus(sender, topicUser, { st: data.st, ts: Number.isFinite(ts) ? ts : Date.now(), plat, app, at: Date.now() });
+      if (data.st === 'offline' && !isRetained) markSeen(sender, topicUser, Date.now());
+      log(`RX MQTT DURUM: ${sender} ${data.st === 'online' ? 'çevrimiçi' : 'çevrimdışı'}${plat ? ' (' + plat + (app ? ' ' + app : '') + ')' : ''}${isRetained ? ' [retained]' : ''}`);
+      renderUserList();
+      if (isChatVisible()) renderChat();
+      return;
+    }
     // Süre aşımı: gönderici ts'ine göre. Ömrü geçmiş retained kayıt broker'dan temizlenir (oturum başına ≤100).
     const kindKey = (leaf === 'geofence' || type === 'geofence') ? 'geofence' : (MQTT_ITEM_TYPES.has(leaf) || leaf === 'pos' ? leaf : type);
     const maxAge = kindKey === 'geofence' ? GEOFENCE_ALERT_MAX_AGE_MS
@@ -4573,7 +4675,7 @@
     'Yolu kaybettim',
     'Geri dönüyorum',
     'Telsiz çekmiyor',
-    'Seni duyuyorum benim anonsum sana gelmiyor',
+    'Seni duyuyorum',
     'Anonsum geliyor mu?',
     'İpucu/Kanıt bulundu',
     'Kayıp kişi bulundu',
@@ -5043,7 +5145,7 @@
   // ---------------- PACKET CODEC v1 (Exact Port of PacketCodec_2.kt) ----------------
   const PacketCodec = (() => {
     const VERSION = 1, FLAG_COMPRESSED = 0x01, MAX_DECOMPRESSED = 1048576;
-    const TYPE_POSITION = 1, TYPE_POI = 2, TYPE_POLYLINE = 3, TYPE_POLYGON_AREA = 4, TYPE_BEARING_ARROW = 5, TYPE_GEO_FILE = 6, TYPE_ALERT = 7, TYPE_ALERT_ACK = 8, TYPE_QUICK_MESSAGE = 9;
+    const TYPE_POSITION = 1, TYPE_POI = 2, TYPE_POLYLINE = 3, TYPE_POLYGON_AREA = 4, TYPE_BEARING_ARROW = 5, TYPE_GEO_FILE = 6, TYPE_ALERT = 7, TYPE_ALERT_ACK = 8, TYPE_QUICK_MESSAGE = 9, TYPE_CHAT = 10;
     const ALERT_SEVERITY_CODE = { INFO: 0, WARNING: 1, CRITICAL: 2 };
     const ALERT_SEVERITY_NAME = ['INFO', 'WARNING', 'CRITICAL'];
     const encUtf8 = new TextEncoder(), decUtf8 = new TextDecoder();
@@ -5142,7 +5244,7 @@
       const typeCode = pkt.type === 'POS' ? TYPE_POSITION : pkt.type === 'POI' ? TYPE_POI
         : pkt.type === 'POLYLINE' ? TYPE_POLYLINE : pkt.type === 'POLYGON' ? TYPE_POLYGON_AREA
         : pkt.type === 'BEARING_ARROW' ? TYPE_BEARING_ARROW : pkt.type === 'GEO_FILE' ? TYPE_GEO_FILE
-        : pkt.type === 'ALERT' ? TYPE_ALERT : pkt.type === 'ALERT_ACK' ? TYPE_ALERT_ACK : pkt.type === 'QUICK_MESSAGE' ? TYPE_QUICK_MESSAGE : 0;
+        : pkt.type === 'ALERT' ? TYPE_ALERT : pkt.type === 'ALERT_ACK' ? TYPE_ALERT_ACK : pkt.type === 'QUICK_MESSAGE' ? TYPE_QUICK_MESSAGE : pkt.type === 'CHAT' ? TYPE_CHAT : 0;
       if (!typeCode) throw new Error('Desteklenmeyen paket tipi: ' + pkt.type);
       w.u8(((VERSION & 0x0F) << 4) | (typeCode & 0x0F));
       w.str(pkt.sender);
@@ -5183,6 +5285,13 @@
         if (!Number.isInteger(msgId) || msgId < 0 || msgId > 16) throw new Error('Geçersiz QuickMessage messageId: ' + msgId);
         w.str(String(pkt.target || '').trim().slice(0, 40));
         w.u8(msgId);
+      } else if (pkt.type === 'CHAT') {
+        const id = String(pkt.id || '').trim(), text = String(pkt.text || '').trim();
+        if (!id || id.length > 16) throw new Error('Chat id 1..16 karakter olmalı');
+        if (!text || text.length > 100) throw new Error('Telsiz sohbet metni 1..100 karakter olmalı');
+        w.str(id);
+        w.str(String(pkt.target || '').trim().slice(0, 40));
+        w.str(text);
       } else if (pkt.type === 'ALERT_ACK') {
         const alertId = String(pkt.alertId || '').trim();
         if (!alertId) throw new Error('AlertAck alertId boş olamaz');
@@ -5231,6 +5340,11 @@
         const messageId = r.u8b();
         if (messageId < 0 || messageId > 16) throw new Error('Geçersiz QuickMessage messageId: ' + messageId);
         pkt = { type: 'QUICK_MESSAGE', sender, target, messageId, ts };
+      } else if (typeCode === TYPE_CHAT) {
+        const id = r.str(), target = r.str(), text = r.str();
+        if (!id || !id.trim() || id.length > 16) throw new Error('Geçersiz Chat id');
+        if (!text || !text.trim() || text.trim().length > 100) throw new Error('Geçersiz Chat metni');
+        pkt = { type: 'CHAT', sender, target, id, text, ts };
 
       } else if (typeCode === TYPE_ALERT_ACK) {
         const alertId = r.str(), target = r.str(), note = r.str();
@@ -5300,7 +5414,7 @@
       const totalSamples = 17640 + (16 + totalDataSymbols) * 378;
       return totalSamples / 44100;
     }
-    return { TYPE_POSITION, TYPE_POI, TYPE_POLYLINE, TYPE_POLYGON_AREA, TYPE_BEARING_ARROW, TYPE_GEO_FILE, TYPE_ALERT, TYPE_ALERT_ACK, TYPE_QUICK_MESSAGE, ALERT_SEVERITY_CODE, ALERT_SEVERITY_NAME, encode, decode, crc16, estimateTransmissionSeconds };
+    return { TYPE_POSITION, TYPE_POI, TYPE_POLYLINE, TYPE_POLYGON_AREA, TYPE_BEARING_ARROW, TYPE_GEO_FILE, TYPE_ALERT, TYPE_ALERT_ACK, TYPE_QUICK_MESSAGE, TYPE_CHAT, ALERT_SEVERITY_CODE, ALERT_SEVERITY_NAME, encode, decode, crc16, estimateTransmissionSeconds };
   })();
 
   // ---------------- ACOUSTIC 4-FSK & 2-FSK MODEM (Exact Port of AcousticModem.kt) ----------------
@@ -5989,6 +6103,15 @@
     if (!pkt) return;
     const sender = pkt.sender || 'Telsiz';
     const ts = pkt.ts || Date.now();
+    markFskSeen(sender);
+    markSeen(sender, '', Date.now());
+    if (pkt.type === 'CHAT') {
+      const target = String(pkt.target || '').trim().slice(0, 40);
+      chatOnChat({ id: `fsk-${String(sender).slice(0, 40)}-${pkt.id}`, sender: String(sender).slice(0, 40), target,
+        text: String(pkt.text).trim(), ts, mine: isMeName(sender), missed: false, radio: true });
+      log(`RX ${modLabel} CHAT [${wireLen} B]: ${sender}${target ? ' → ' + target : ''}: ${pkt.text}`);
+      return;
+    }
     if (pkt.type === 'POS') {
       upsertUserPos(sender, pkt.lat, pkt.lon, ts, 'FSK');
       log(`RX ${modLabel} POS [${wireLen} B]: ${sender} (${pkt.lat.toFixed(6)}, ${pkt.lon.toFixed(6)})`);
