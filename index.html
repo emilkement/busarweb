@@ -514,6 +514,10 @@
   .gpx-rec { margin-top:4px; padding:4px 6px; border-radius:4px; background:#3b0a0a; border:1px solid #b91c1c; color:#fecaca; font-size:11px; }
   .gpx-rec .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#ef4444; margin-right:4px; animation: gpxBlink 1.2s infinite; }
   @keyframes gpxBlink { 50% { opacity: .25; } }
+  .user-sortbar { display:flex; gap:6px; margin-bottom:6px; }
+  .user-sortbar select { flex:1 1 60%; min-width:0; }
+  .user-sortbar input { flex:1 1 40%; min-width:0; }
+  .user-dist { font-size:11px; color:#93c5fd; margin-left:4px; }
   .bat-badge { font-size:11px; font-weight:600; color:#cbd5e1; }
   .bat-badge.low { color:#f87171; }
   .chat-unread { display:inline-block; min-width:16px; padding:0 4px; border-radius:8px; background:#dc2626; color:#fff; font-size:10px; line-height:16px; margin-left:3px; }
@@ -846,6 +850,19 @@
           <span>İzleri Göster</span>
         </label>
       </h3>
+      <div class="user-sortbar">
+        <select id="userSort" title="Kullanıcı listesini sırala">
+          <option value="online">Sırala: Çevrimiçi önce</option>
+          <option value="dist">Sırala: Yakınlık</option>
+          <option value="recent">Sırala: Son güncelleme</option>
+          <option value="name">Sırala: Ad (A→Z)</option>
+          <option value="bat">Sırala: Pil (düşük önce)</option>
+          <option value="speed">Sırala: Hız (hızlı önce)</option>
+          <option value="rec">Sırala: GPX kaydı olanlar önce</option>
+        </select>
+        <input id="userFilter" type="search" placeholder="Ara…" maxlength="40" />
+      </div>
+      <div id="userSortHint" class="hint" style="display:none;margin:2px 0 4px;"></div>
       <div id="userList" class="hint">Henüz kullanıcı konumu yok.</div>
     </div>
 
@@ -3420,16 +3437,63 @@
       `</div>`;
 
   }
+  // ---- Kullanıcı listesi sıralama / arama ----
+  const USER_SORT_STORE_KEY = 'sarmap_userSort';
+  try {
+    const savedSort = localStorage.getItem(USER_SORT_STORE_KEY);
+    if (savedSort && [...$('userSort').options].some(o => o.value === savedSort)) $('userSort').value = savedSort;
+  } catch (_) {}
+  function userSortRef() {
+    if (state.myPos) return { lat: state.myPos.lat, lon: state.myPos.lon, label: 'kendi konumunuza' };
+    const c = map.getCenter();
+    return { lat: c.lat, lon: c.lng, label: 'harita merkezine (kendi konumunuz ayarlı değil)' };
+  }
+  function sortedFilteredUsers() {
+    const mode = $('userSort').value;
+    const q = $('userFilter').value.trim().toLocaleLowerCase('tr');
+    let list = [...state.users.values()];
+    if (q) list = list.filter(u => String(u.sender).toLocaleLowerCase('tr').includes(q));
+    const ref = userSortRef();
+    const dist = u => calcDistance(ref.lat, ref.lon, u.lat, u.lon);
+    const ts = u => toEpochMs(u.ts) || 0;
+    const byName = (a, b) => String(a.sender).localeCompare(String(b.sender), 'tr');
+    const onl = u => isOnline(u.sender) ? 0 : 1;
+    const batOf = u => { const b = peerBattery.get(peerKey(u.sender)) || peerBattery.get(String(u.sender).toLowerCase()); return b ? b.bat : Infinity; };
+    const spd = u => (u.motion && Number.isFinite(u.motion.spd)) ? u.motion.spd : -1;
+    const cmp = {
+      online: (a, b) => onl(a) - onl(b) || ts(b) - ts(a) || byName(a, b),
+      dist: (a, b) => dist(a) - dist(b) || byName(a, b),
+      recent: (a, b) => ts(b) - ts(a) || byName(a, b),
+      name: byName,
+      bat: (a, b) => batOf(a) - batOf(b) || byName(a, b),
+      speed: (a, b) => spd(b) - spd(a) || byName(a, b),
+      rec: (a, b) => (state.gpxRec.has(a.sender) ? 0 : 1) - (state.gpxRec.has(b.sender) ? 0 : 1) || onl(a) - onl(b) || byName(a, b)
+    }[mode] || byName;
+    list.sort(cmp);
+    return { list, mode, ref, dist };
+  }
+  $('userSort').addEventListener('change', () => {
+    try { localStorage.setItem(USER_SORT_STORE_KEY, $('userSort').value); } catch (_) {}
+    renderUserList();
+  });
+  $('userFilter').addEventListener('input', () => renderUserList());
+  map.on('moveend', () => { if ($('userSort').value === 'dist' && !state.myPos) renderUserList(); });
+
   function renderUserList() {
-    $('userCount').textContent = state.users.size;
+    const { list, mode, ref, dist } = sortedFilteredUsers();
+    $('userCount').textContent = list.length === state.users.size ? state.users.size : `${list.length} / ${state.users.size}`;
+    const hint = $('userSortHint');
+    if (mode === 'dist' && state.users.size) { hint.style.display = ''; hint.textContent = `Uzaklık ${ref.label} göre.`; }
+    else hint.style.display = 'none';
     $('userList').innerHTML = state.users.size === 0 ? 'Henüz kullanıcı konumu yok.' :
-      [...state.users.values()].map(u => {
+      list.length === 0 ? 'Aramaya uyan kullanıcı yok.' :
+      list.map(u => {
         const tsMs = toEpochMs(u.ts);
         const exactTime = tsMs ? new Date(tsMs).toLocaleString('tr-TR') : '';
         return `
         <div class="item">
           <div class="item-head">
-            <span style="display:flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:2px;background:${u.color};display:inline-block;"></span><b>${esc(u.sender)}</b>${batteryHtml(u.sender)}</span>
+            <span style="display:flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:2px;background:${u.color};display:inline-block;"></span><b>${esc(u.sender)}</b>${batteryHtml(u.sender)}${mode === 'dist' ? `<span class="user-dist">${esc(fmtDist(dist(u)))}</span>` : ''}</span>
             <span class="src-badge src-${u.src}">${u.src}</span>
           </div>
           <div class="hint">${u.lat.toFixed(5)}, ${u.lon.toFixed(5)} · <span title="${esc(exactTime)}">${fmtMinutesAgo(u.ts)}</span> · ${u.track.length} nokta · ${presenceHtml(u.sender)}</div>
