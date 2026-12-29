@@ -514,6 +514,8 @@
   .gpx-rec { margin-top:4px; padding:4px 6px; border-radius:4px; background:#3b0a0a; border:1px solid #b91c1c; color:#fecaca; font-size:11px; }
   .gpx-rec .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#ef4444; margin-right:4px; animation: gpxBlink 1.2s infinite; }
   @keyframes gpxBlink { 50% { opacity: .25; } }
+  .bat-badge { font-size:11px; font-weight:600; color:#cbd5e1; }
+  .bat-badge.low { color:#f87171; }
   .chat-unread { display:inline-block; min-width:16px; padding:0 4px; border-radius:8px; background:#dc2626; color:#fff; font-size:10px; line-height:16px; margin-left:3px; }
   .chat-feed { margin-top:8px; height:min(52vh, 460px); overflow-y:auto; background:var(--panel-2); border:1px solid var(--border); border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:6px; }
   .chat-msg { max-width:82%; padding:6px 8px; border-radius:8px; font-size:12.5px; line-height:1.35; word-break:break-word; white-space:pre-wrap; }
@@ -1507,6 +1509,7 @@
     objects: new Map(),
     users: new Map(),
     gpxTracks: new Map(),
+    myBattery: null,        // §16: tarayıcının pil yüzdesi (navigator.getBattery varsa)
     gpxRec: new Map(),      // GPX kaydı süren kişiler: sender -> { sender, startedAt, pts }
     gpxRecStopSender: null,
     dedup: new Map(),
@@ -1751,8 +1754,9 @@
       const k = String(n || '').trim();
       if (!k) return;
       [k.toLowerCase(), peerKey(k)].forEach(key => {
+        // Geliş sırası belirleyicidir (tek retained topic): offline will'in ts'i bağlantı anıdır,
+        // yani kendisinden önceki online mesajından eski görünür; ts'e göre elemek yanlış olur.
         const prev = peerStatus.get(key);
-        if (prev && prev.ts > rec.ts) return; // daha eski durum
         peerStatus.set(key, {
           ...rec,
           plat: rec.plat || (prev && prev.plat) || '', // offline will cihaz/sürüm taşımaz: öncekini hatırla
@@ -1760,6 +1764,34 @@
         });
       });
     });
+  }
+  // §16: kişi başına son alınan pil yüzdesi (çevrimdışı / boş pos / FSK pos sonrası da kalır).
+  const peerBattery = new Map(); // peerKey / küçük harf ad -> { bat, ts }
+  function setPeerBattery(sender, topicUser, bat, ts) {
+    const t = Number(ts) || Date.now();
+    [sender, topicUser].forEach(n => {
+      const k = String(n || '').trim();
+      if (!k) return;
+      [k.toLowerCase(), peerKey(k)].forEach(key => {
+        const prev = peerBattery.get(key);
+        if (!prev || prev.ts <= t) peerBattery.set(key, { bat, ts: t });
+      });
+    });
+  }
+  function batteryHtml(name) {
+    const k = String(name || '').trim();
+    if (!k) return '';
+    const b = peerBattery.get(peerKey(k)) || peerBattery.get(k.toLowerCase());
+    if (!b) return '';
+    const low = b.bat <= 20;
+    return `<span class="bat-badge${low ? ' low' : ''}" title="Pil (son bilinen)">🔋 %${b.bat}</span>`;
+  }
+  if (navigator.getBattery) {
+    navigator.getBattery().then(b => {
+      const upd = () => { const v = Math.round(Number(b.level) * 100); state.myBattery = Number.isInteger(v) && v >= 0 && v <= 100 ? v : null; };
+      upd();
+      b.addEventListener('levelchange', upd);
+    }).catch(() => {});
   }
   function markFskSeen(name) {
     const k = String(name || '').trim();
@@ -3397,7 +3429,7 @@
         return `
         <div class="item">
           <div class="item-head">
-            <span style="display:flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:2px;background:${u.color};display:inline-block;"></span><b>${esc(u.sender)}</b></span>
+            <span style="display:flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:2px;background:${u.color};display:inline-block;"></span><b>${esc(u.sender)}</b>${batteryHtml(u.sender)}</span>
             <span class="src-badge src-${u.src}">${u.src}</span>
           </div>
           <div class="hint">${u.lat.toFixed(5)}, ${u.lon.toFixed(5)} · <span title="${esc(exactTime)}">${fmtMinutesAgo(u.ts)}</span> · ${u.track.length} nokta · ${presenceHtml(u.sender)}</div>
@@ -4217,6 +4249,7 @@
     const id = makeObjectId('pos');
     markSent(id, ts);
     const payload = { v: 1, type: 'pos', id, sender, ts, lat, lon };
+    if (Number.isInteger(state.myBattery) && state.myBattery >= 0 && state.myBattery <= 100) payload.bat = state.myBattery;
     // §12 isteğe bağlı alanlar (yalnızca GPS'ten gelen, bu konuma ait geçerli değerler)
     const mo = state.myPos && state.myPos.motion;
     if (mo && Math.abs(state.myPos.lat - latVal) < 1e-9 && Math.abs(state.myPos.lon - lonVal) < 1e-9) {
@@ -4416,6 +4449,11 @@
         return n;
       };
       const motion = { spd: optNum(data.spd, 0, 150), alt: optNum(data.alt, -500, 9000), hdg: optNum(data.hdg, 0, 360, true) };
+      // §16: pil yüzdesi (tam sayı 0–100). Son alınan değer saklanır; yoksa / geçersizse eski değer kalır.
+      const batRaw = data.bat;
+      if (batRaw !== null && batRaw !== undefined && batRaw !== '' && Number.isInteger(Number(batRaw)) && Number(batRaw) >= 0 && Number(batRaw) <= 100) {
+        setPeerBattery(sender, topicUser, Number(batRaw), ts);
+      }
       upsertUserPos(sender, lat, lon, ts, 'MQTT', motion);
       log(`RX MQTT POS: ${sender} (${lat.toFixed(5)}, ${lon.toFixed(5)})`);
     } else if (type === 'poi' || leaf === 'poi') {
